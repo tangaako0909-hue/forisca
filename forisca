@@ -1,0 +1,257 @@
+-- Multi-Ball 3D Circle Trajectory Core (All-Ball Dive Edition)
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local Players = game:GetService("Players")
+local ContextActionService = game:GetService("ContextActionService")
+local CoreGui = game:GetService("CoreGui")
+
+-- CONFIGURATION
+local MARKER_COLOR = Color3.fromRGB(0, 255, 128) -- Neon Green
+local MARKER_SIZE = Vector3.new(1.2, 1.2, 1.2)   -- Kept small and compact in 3D space
+local GRAVITY = 28                              -- Trajectory physics multiplier
+local DEFAULT_FLOOR_Y = 0.5                     -- Change this if your gym floor sits higher/lower
+local TRACK_SPEED = 18                          -- Slightly lowered to act as a low-pass filter
+local DiveDistanceCap = 25                      -- Your custom range cap
+local MIN_SPEED = 60                            -- CHANGE MINIMUM SPEED HERE (0 tracks all balls)
+
+-- Secure Folder Setup
+local StreamProofContainer = CoreGui:FindFirstChild("StreamProof_Markers")
+if not StreamProofContainer then
+    StreamProofContainer = Instance.new("Folder")
+    StreamProofContainer.Name = "StreamProof_Markers"
+    StreamProofContainer.Parent = CoreGui
+end
+
+local activeTrackers = {}
+local raycastParams = RaycastParams.new()
+raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function create3DCircleMarker(ballModel)
+    local renderAnchor = Instance.new("Part")
+    renderAnchor.Name = "3DAnchor_" .. tostring(ballModel:GetDebugId())
+    renderAnchor.Size = MARKER_SIZE
+    renderAnchor.Shape = Enum.PartType.Ball
+    renderAnchor.Color = MARKER_COLOR
+    renderAnchor.Material = Enum.Material.Neon
+    renderAnchor.Transparency = 1 -- Permanently Invisible
+    renderAnchor.Anchored = true
+    renderAnchor.CanCollide = false
+    renderAnchor.CastShadow = false
+    renderAnchor.Parent = StreamProofContainer
+
+    local selectionSphere = Instance.new("SelectionSphere")
+    selectionSphere.Name = "OutlineRing"
+    selectionSphere.Color3 = MARKER_COLOR
+    selectionSphere.Adornee = renderAnchor
+    selectionSphere.Transparency = 1 -- Permanently Invisible
+    selectionSphere.Parent = renderAnchor
+
+    return renderAnchor
+end
+
+local function calculateLandingPoint(pos, vel, targetY)
+    local g = -GRAVITY
+    local y0 = pos.Y - targetY
+    local vy = vel.Y
+    
+    local discriminant = (vy * vy) - (2 * g * y0)
+    if discriminant < 0 then return nil end 
+    
+    local t = (-vy - math.sqrt(discriminant)) / g
+    if t < 0 then t = (-vy + math.sqrt(discriminant)) / g end
+    
+    if t and t > 0.01 then
+        return Vector3.new(pos.X + (vel.X * t), targetY, pos.Z + (vel.Z * t))
+    end
+    return nil
+end
+
+local function trackBallObject(ballModel)
+    if activeTrackers[ballModel] then return end
+    
+    local ballPart = ballModel:WaitForChild("BallPart", 5)
+    if not ballPart or not ballPart:IsA("BasePart") then return end
+    
+    local myMarker = create3DCircleMarker(ballModel)
+    local smoothedTargetPos = Vector3.new(ballPart.Position.X, DEFAULT_FLOOR_Y, ballPart.Position.Z)
+    
+    local positionHistory = {}
+    local maxHistory = 4 
+
+    local connection
+    connection = RunService.RenderStepped:Connect(function(dt)
+        if not ballModel or not ballModel.Parent then
+            if connection then connection:Disconnect() end
+            if myMarker then myMarker:Destroy() end
+            activeTrackers[ballModel] = nil
+            return
+        end
+        
+        local currentPosition = ballPart.Position
+        dt = math.max(dt, 0.001)
+        
+        table.insert(positionHistory, {pos = currentPosition, time = os.clock()})
+        if #positionHistory > maxHistory then
+            table.remove(positionHistory, 1)
+        end
+        
+        local derivedVelocity = Vector3.zero
+        if #positionHistory >= 2 then
+            local oldest = positionHistory[1]
+            local newest = positionHistory[#positionHistory]
+            local totalTime = newest.time - oldest.time
+            if totalTime > 0 then
+                derivedVelocity = (newest.pos - oldest.pos) / totalTime
+            end
+        end
+        
+        local filterList = {ballModel, myMarker, Workspace.CurrentCamera}
+        local localPlayer = Players.LocalPlayer
+        if localPlayer and localPlayer.Character then table.insert(filterList, localPlayer.Character) end
+        raycastParams.FilterDescendantsInstances = filterList
+        
+        local floorRay = Workspace:Raycast(currentPosition, Vector3.new(0, -150, 0), raycastParams)
+        local detectedFloorY = floorRay and floorRay.Position.Y or DEFAULT_FLOOR_Y
+        
+        local targetWorldPos = Vector3.new(currentPosition.X, detectedFloorY, currentPosition.Z)
+        
+        local currentSpeed = derivedVelocity.Magnitude
+        if currentSpeed > 3 and currentSpeed < 300 then
+            local landingPos = calculateLandingPoint(currentPosition, derivedVelocity, detectedFloorY)
+            if landingPos then
+                targetWorldPos = landingPos
+            end
+        end
+        
+        local alpha = 1 - math.exp(-TRACK_SPEED * dt)
+        smoothedTargetPos = smoothedTargetPos:Lerp(targetWorldPos, alpha)
+        
+        if myMarker then
+            myMarker.CFrame = CFrame.new(smoothedTargetPos)
+        end
+        
+        -- Store the dynamic speed directly into our tracking table instead of relying on parts
+        if activeTrackers[ballModel] then
+            activeTrackers[ballModel].CurrentSpeed = currentSpeed
+        end
+    end)
+    
+    activeTrackers[ballModel] = {
+        Marker = myMarker,
+        Connection = connection,
+        CurrentSpeed = 0
+    }
+end
+
+Workspace.ChildAdded:Connect(function(child)
+    if child.Name == "Ball" then trackBallObject(child) end
+end)
+
+for _, child in ipairs(Workspace:GetChildren()) do
+    if child.Name == "Ball" then trackBallObject(child) end
+end
+
+--// Human-like 8 directions
+local humanDirs = {
+    Vector3.new(0, 0, -1),              -- W
+    Vector3.new(1, 0, -1).Unit,         -- W+D
+    Vector3.new(-1, 0, -1).Unit,        -- W+A
+    Vector3.new(0, 0, 1),               -- S
+    Vector3.new(-1, 0, 0),              -- A
+    Vector3.new(1, 0, 0),               -- D
+    Vector3.new(-1, 0, 1).Unit,         -- S+A
+    Vector3.new(1, 0, 1).Unit           -- S+D
+}
+
+local function snapDirection(dir)
+    if dir.Magnitude == 0 then return nil end
+    dir = dir.Unit
+    local bestDir, bestDot = nil, -1
+    for _, hDir in ipairs(humanDirs) do
+        local dot = dir:Dot(hDir)
+        if dot > bestDot then
+            bestDot = dot
+            bestDir = hDir
+        end
+    end
+    return bestDir
+end
+
+--// Player Setup
+local LocalPlayer = Players.LocalPlayer
+local Character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+local Humanoid = Character:WaitForChild("Humanoid")
+local Root = Character:WaitForChild("HumanoidRootPart")
+
+LocalPlayer.CharacterAdded:Connect(function(char)
+    Character = char; Humanoid = char:WaitForChild("Humanoid"); Root = char:WaitForChild("HumanoidRootPart")
+end)
+
+-- Closest Marker logic completely unlinked from visual transparency values
+local function getClosestMarker()
+    if not Root then return nil end
+    local closestMarker = nil
+    local closestDistance = math.huge
+
+    for ballModel, data in pairs(activeTrackers) do
+        local markerInstance = data.Marker
+        local ballSpeed = data.CurrentSpeed
+        
+        -- Check if the marker exists and meets our velocity threshold programmatically
+        if markerInstance and markerInstance.Parent and ballSpeed >= MIN_SPEED then
+            local distance = (markerInstance.Position - Root.Position).Magnitude
+            
+            -- Keep our competitive prioritization
+            if distance <= DiveDistanceCap then
+                if distance < closestDistance then
+                    closestDistance = distance
+                    closestMarker = markerInstance
+                end
+            end
+        end
+    end
+    return closestMarker
+end
+
+--// Dive at Marker when pressing V
+local function diveAction(actionName, inputState, inputObject)
+    if inputState ~= Enum.UserInputState.Begin then
+        return Enum.ContextActionResult.Pass
+    end
+
+    local marker = getClosestMarker()
+    if not marker or not Root or not Humanoid then
+        return Enum.ContextActionResult.Pass
+    end
+
+    local rootPos = Root.Position
+
+    -- Raw direction toward invisible marker
+    local targetXZ = Vector3.new(marker.Position.X, rootPos.Y, marker.Position.Z)
+    local rawDir = (targetXZ - rootPos).Unit
+
+    -- Snap to human direction (W, S, A, D, diagonals only)
+    local direction = snapDirection(rawDir)
+    if not direction then return Enum.ContextActionResult.Pass end
+
+    -- Orient Root and dive
+    Root.CFrame = CFrame.lookAt(rootPos, rootPos + direction)
+    Humanoid:Move(direction, false)
+
+    -- Stop movement shortly after
+    task.delay(0.06, function()
+        if Humanoid and Humanoid.Parent then
+            Humanoid:Move(Vector3.new(0,0,0), false)
+        end
+    end)
+
+    return Enum.ContextActionResult.Pass
+end
+
+ContextActionService:BindActionAtPriority(
+    "DiveAtMarker",
+    diveAction,
+    false,
+    Enum.ContextActionPriority.High.Value,
+    Enum.KeyCode.V
+)
